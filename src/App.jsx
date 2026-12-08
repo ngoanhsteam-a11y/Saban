@@ -1,6 +1,6 @@
 import React, { useState, useMemo } from 'react';
 import { 
-  Layout, Ruler, Bot, Sparkles, Loader2, Wrench, 
+  Layout, Bot, Sparkles, Loader2, Wrench, 
   Calculator, Coins, SquareDashed, Download, CheckCircle2, Layers, ShieldCheck, Sliders
 } from 'lucide-react';
 
@@ -26,7 +26,7 @@ const cleanAIText = (rawText) => {
     .replace(/^\|.*\|$/gm, (line) => line.replace(/\|/g, ' • ').trim());
 };
 
-// Gọi Gemini API kèm cơ chế tự động thử lại khi lỗi 503/429
+// Gọi Gemini API với cơ chế tự động đổi model dự phòng khi gặp lỗi 404 hoặc 503/429
 const fetchGemini = async (prompt) => {
   const apiKey = getApiKey();
   if (!apiKey) {
@@ -34,41 +34,50 @@ const fetchGemini = async (prompt) => {
   }
 
   const formattedPrompt = `${prompt}\n\nYÊU CẦU TRÌNH BÀY: Trả lời hoàn toàn bằng danh sách gạch đầu dòng ngắn gọn, rõ ràng. TUYỆT ĐỐI KHÔNG dùng bảng Markdown (ký tự |) và KHÔNG dùng công thức LaTeX (ký tự $).`;
-  const maxRetries = 3;
+  const models = ['gemini-2.5-flash', 'gemini-2.5-flash-lite', 'gemini-2.0-flash'];
+  let lastError = "";
 
-  for (let attempt = 0; attempt < maxRetries; attempt++) {
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash:generateContent?key=${apiKey}`,
-      {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          contents: [{ parts: [{ text: formattedPrompt }] }]
-        })
+  for (const modelName of models) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const response = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${apiKey}`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            contents: [{ parts: [{ text: formattedPrompt }] }]
+          })
+        }
+      );
+
+      if (response.ok) {
+        const result = await response.json();
+        const raw = result.candidates?.[0]?.content?.parts?.[0]?.text || "Không nhận được phản hồi từ AI.";
+        return cleanAIText(raw);
       }
-    );
 
-    if (response.ok) {
-      const result = await response.json();
-      const raw = result.candidates?.[0]?.content?.parts?.[0]?.text || "Không nhận được phản hồi từ AI.";
-      return cleanAIText(raw);
+      lastError = `HTTP error! status: ${response.status}`;
+
+      if (response.status === 404) break;
+
+      if (response.status === 503 || response.status === 429) {
+        await new Promise((r) => setTimeout(r, 1500));
+        continue;
+      }
+
+      throw new Error(lastError);
     }
-
-    if ((response.status === 503 || response.status === 429) && attempt < maxRetries - 1) {
-      await new Promise((r) => setTimeout(r, 2000 * (attempt + 1)));
-      continue;
-    }
-
-    throw new Error(`HTTP error! status: ${response.status}`);
   }
+
+  throw new Error(lastError);
 };
 
 // ============================================================================
-// THUẬT TOÁN HÌNH HỌC TỐI ƯU RIÊNG CHO TẤM FORMEX (PVC FOAM) & KHUNG NHÔM 2060
+// THUẬT TOÁN HÌNH HỌC BO TRÒN R5 CHUYÊN DỤNG CHO FORMEX & KHUNG NHÔM 2060
 // ============================================================================
 
 // Nội suy bo tròn góc (Corner Fillet) mượt cho đường cắt CNC/Laser
-const filletClosedPolygon = (rawVertices, arcSegments = 8) => {
+const filletClosedPolygon = (rawVertices, arcSegments = 10) => {
   const pts = rawVertices.filter((pt, idx) => {
     const prev = rawVertices[(idx - 1 + rawVertices.length) % rawVertices.length];
     return Math.hypot(pt.x - prev.x, pt.y - prev.y) > 1e-3;
@@ -111,7 +120,8 @@ const filletClosedPolygon = (rawVertices, arcSegments = 8) => {
 
     const halfTan = Math.tan(theta / 2);
     let tangentDist = r / halfTan;
-    const maxDist = Math.min(len1, len2) * 0.44;
+    // Cho phép tiếp tuyến đạt tối đa 49% cạnh để giữ trọn bán kính R5 mà không chồng lấn cung
+    const maxDist = Math.min(len1, len2) * 0.49;
     if (tangentDist > maxDist) {
       tangentDist = maxDist;
     }
@@ -148,15 +158,15 @@ const filletClosedPolygon = (rawVertices, arcSegments = 8) => {
   return result;
 };
 
-// Tạo đỉnh trên 1 cạnh với 3 chế độ chuyên biệt chống gãy cho Formex
+// Tạo đỉnh trên 1 cạnh với bo tròn R5 cho cả góc ngàm và góc tấm
 const getEdgeVertices = (x1, y1, x2, y2, tabType, options) => {
   const {
     kerf = 0.1,
     jointMode = 'formex_trapezoid',
-    customDepth = 10,
+    customDepth = 11,
     customUndercut = -2.5,
-    tabFillet = 4.5,
-    cornerRadius = 3.0
+    tabFillet = 5.0,
+    cornerRadius = 5.0
   } = options;
 
   if (tabType === 0) {
@@ -180,24 +190,19 @@ const getEdgeVertices = (x1, y1, x2, y2, tabType, options) => {
   let baseHalfWidth = 30 * scale;
 
   if (jointMode === 'single_heavy') {
-    // 1 Ngàm đơn bản đại 90mm ở chính giữa
     positions = [0.5 * L];
-    baseHalfWidth = 44 * scale;
+    baseHalfWidth = 45 * scale;
   } else if (jointMode === 'formex_wave') {
-    // 2 Ngàm sóng bản rộng đàn hồi nhẹ
     positions = [0.27 * L, 0.73 * L];
-    baseHalfWidth = 24 * scale;
+    baseHalfWidth = 25 * scale;
   } else {
-    // 'formex_trapezoid': 2 Mộng thang chân rộng (Không thắt cổ - chống đứt 100%)
     positions = [0.27 * L, 0.73 * L];
-    baseHalfWidth = 28 * scale;
+    baseHalfWidth = 29 * scale;
   }
 
   const depth = customDepth * scale + k;
   const neckHalf = baseHalfWidth + k;
-  // customUndercut < 0: chân rộng hơn đỉnh (mộng hình thang tự lựa). customUndercut > 0: đỉnh loe nhẹ khóa bấm
   const headHalf = (baseHalfWidth + customUndercut) * scale + k;
-  const rFillet = Math.min(tabFillet, customDepth * 0.48);
 
   const vertices = [];
 
@@ -206,22 +211,22 @@ const getEdgeVertices = (x1, y1, x2, y2, tabType, options) => {
       {
         x: x1 + ux * (centerPos - neckHalf),
         y: y1 + uy * (centerPos - neckHalf),
-        r: rFillet
+        r: tabFillet
       },
       {
         x: x1 + ux * (centerPos - headHalf) + nx * depth,
         y: y1 + uy * (centerPos - headHalf) + ny * depth,
-        r: rFillet
+        r: tabFillet
       },
       {
         x: x1 + ux * (centerPos + headHalf) + nx * depth,
         y: y1 + uy * (centerPos + headHalf) + ny * depth,
-        r: rFillet
+        r: tabFillet
       },
       {
         x: x1 + ux * (centerPos + neckHalf),
         y: y1 + uy * (centerPos + neckHalf),
-        r: rFillet
+        r: tabFillet
       }
     );
   });
@@ -240,7 +245,7 @@ const generateTilePoints = (size, edges, offsetX = 0, offsetY = 0, options = {})
   rawVertices.push(...getEdgeVertices(offsetX + size, offsetY + size, offsetX + size, offsetY, right, options));
   rawVertices.push(...getEdgeVertices(offsetX + size, offsetY, offsetX, offsetY, bottom, options));
 
-  return filletClosedPolygon(rawVertices, 8);
+  return filletClosedPolygon(rawVertices, 10);
 };
 
 // Tạo nội dung file DXF chuẩn AutoCAD R12 (Đơn vị: mm)
@@ -291,36 +296,31 @@ export default function App() {
   const [length, setLength] = useState(1500);
   const [tileSize, setTileSize] = useState(300);
 
-  // Mặc định chọn chế độ tối ưu nhất cho Formex có khung nhôm 2060
+  // Mặc định bo tất cả các góc R5mm
   const [jointMode, setJointMode] = useState('formex_trapezoid');
-  const [customDepth, setCustomDepth] = useState(10); // Ngàm nông 10mm chống bẩy gãy
-  const [customUndercut, setCustomUndercut] = useState(-2.5); // -2.5mm: Chân rộng hơn đỉnh (không thắt cổ)
-  const [tabFillet, setTabFillet] = useState(4.5);
-  const [cornerRadius, setCornerRadius] = useState(3.0);
+  const [customDepth, setCustomDepth] = useState(11); // Sâu 11mm để cung bo R5 lượn trọn vẹn
+  const [customUndercut, setCustomUndercut] = useState(-2.5); // Mộng thang chân rộng chống gãy Formex
+  const [tabFillet, setTabFillet] = useState(5.0); // Bo góc ngàm R5
+  const [cornerRadius, setCornerRadius] = useState(5.0); // Bo 4 góc đỉnh tấm R5
   const [kerf, setKerf] = useState(0.1);
   const [material, setMaterial] = useState('Nhựa PVC Foam (Formex cứng) 8mm - 10mm');
 
   const [loadingAI, setLoadingAI] = useState({ floor: false, frame: false, mat: false, cost: false });
   const [aiResult, setAiResult] = useState({ floor: '', frame: '', mat: '', cost: '' });
 
-  // Khi người dùng đổi chế độ mẫu ngàm, tự động nạp bộ thông số chuẩn cho chế độ đó
   const handleSelectJointPreset = (mode) => {
     setJointMode(mode);
+    setTabFillet(5.0);
+    setCornerRadius(5.0);
     if (mode === 'formex_trapezoid') {
-      // Mộng thang chân rộng (Dùng khi có khung nhôm 2060 giữ ngoài) -> Không thắt cổ, tháo lắp siêu bền
-      setCustomDepth(10);
+      setCustomDepth(11);
       setCustomUndercut(-2.5);
-      setTabFillet(4.5);
     } else if (mode === 'formex_wave') {
-      // Ngàm sóng đàn hồi nhẹ cho Formex (Độ loe chỉ 1.2mm vừa đủ ôm khít mà không rách xốp)
-      setCustomDepth(10);
+      setCustomDepth(11);
       setCustomUndercut(1.2);
-      setTabFillet(4.8);
     } else if (mode === 'single_heavy') {
-      // Ngàm đơn bản đại 90mm ở giữa
       setCustomDepth(12);
       setCustomUndercut(1.5);
-      setTabFillet(5.0);
     }
   };
 
@@ -350,7 +350,7 @@ export default function App() {
   const handleExportSingleTileDXF = (name, edges) => {
     const points = generateTilePoints(tileSize, edges, 0, 0, geoOptions);
     const dxfContent = buildDXFContent([{ points, layer: "CUT_OUTLINE", color: 7 }]);
-    downloadDXFFile(`${name}_${tileSize}x${tileSize}mm_${jointMode}.dxf`, dxfContent);
+    downloadDXFFile(`${name}_${tileSize}x${tileSize}mm_R${tabFillet}.dxf`, dxfContent);
   };
 
   const handleExportAllTilesDXF = () => {
@@ -374,7 +374,7 @@ export default function App() {
     }
 
     const dxfContent = buildDXFContent(polylines);
-    downloadDXFFile(`Sa_Ban_Formex_${actualWidth}x${actualLength}mm.dxf`, dxfContent);
+    downloadDXFFile(`Sa_Ban_Formex_R${tabFillet}_${actualWidth}x${actualLength}mm.dxf`, dxfContent);
   };
 
   const runAIAssistant = async (type, promptText) => {
@@ -401,11 +401,11 @@ export default function App() {
                 Thiết kế Sa Bàn {actualWidth}x{actualLength}mm
               </h1>
               <span className="px-2.5 py-0.5 text-xs font-bold bg-teal-100 text-teal-800 rounded-full flex items-center gap-1">
-                <ShieldCheck className="w-3.5 h-3.5" /> Chuyên Dụng Cho Formex & CNC
+                <ShieldCheck className="w-3.5 h-3.5" /> Formex Bo Góc R{tabFillet} / R{cornerRadius}
               </span>
             </div>
             <p className="text-sm text-slate-500 mt-0.5">
-              Module {tileSize}x{tileSize}mm • Khung nhôm 2060 • Ngàm sâu {customDepth}mm (Độ loe: {customUndercut}mm)
+              Module {tileSize}x{tileSize}mm • Khung nhôm 2060 • Bo góc ngàm R{tabFillet}mm & Bo góc tấm R{cornerRadius}mm
             </p>
           </div>
 
@@ -431,7 +431,7 @@ export default function App() {
               }`}
             >
               <Sliders className="w-4 h-4" />
-              Tối ưu Ngàm Formex & Xuất DXF
+              Tối ưu Ngàm & Xuất DXF
             </button>
 
             <button
@@ -459,13 +459,7 @@ export default function App() {
                 Sơ đồ {stats.total} mảnh ghép ({cols}x{rows})
               </h2>
               <p className="text-xs text-slate-500 mb-5 text-center">
-                Chế độ hiện tại: <strong>
-                  {jointMode === 'formex_trapezoid'
-                    ? 'Mộng Thang Chân Rộng (Chống gãy 100% khi dùng với Khung Nhôm 2060)'
-                    : jointMode === 'formex_wave'
-                    ? 'Ngàm Sóng Đàn Hồi Nhẹ (Độ loe 1.2mm chuyên cho xốp Formex)'
-                    : 'Ngàm Đơn Bản Đại 90mm (Chịu lực cao)'}
-                </strong>
+                Toàn bộ góc tấm và góc ngàm được bo tròn <strong>R{tabFillet}mm</strong> chống gãy, chống mẻ cạnh khi tháo lắp
               </p>
 
               {/* Bộ chọn nhanh */}
@@ -498,16 +492,16 @@ export default function App() {
                 </div>
                 <div className="col-span-2">
                   <label className="block text-xs font-semibold text-teal-700 uppercase mb-1">
-                    Chế độ ngàm tối ưu cho Formex
+                    Chế độ ngàm bo R{tabFillet} cho Formex
                   </label>
                   <select
                     value={jointMode}
                     onChange={(e) => handleSelectJointPreset(e.target.value)}
                     className="w-full px-3 py-2 border border-teal-300 bg-teal-50/60 text-teal-950 rounded-xl text-sm font-semibold focus:ring-2 focus:ring-teal-500 outline-none"
                   >
-                    <option value="formex_trapezoid">1. Mộng Thang Chân Rộng (Tối ưu nhất cho Formex + Khung 2060)</option>
-                    <option value="formex_wave">2. Ngàm Sóng Đàn Hồi Nhẹ (Loe 1.2mm - Bấm êm không rách Formex)</option>
-                    <option value="single_heavy">3. Ngàm Đơn Bản Đại 90mm (1 Mộng lớn chính giữa siêu khỏe)</option>
+                    <option value="formex_trapezoid">1. Mộng Thang Chân Rộng R5 (Tối ưu nhất cho Formex + Khung 2060)</option>
+                    <option value="formex_wave">2. Ngàm Sóng Đàn Hồi Nhẹ R5 (Loe 1.2mm - Bấm êm không rách)</option>
+                    <option value="single_heavy">3. Ngàm Đơn Bản Đại 90mm R5 (1 Mộng lớn chính giữa)</option>
                   </select>
                 </div>
               </div>
@@ -602,10 +596,10 @@ export default function App() {
               <div className="bg-gradient-to-br from-teal-600 to-emerald-700 rounded-2xl shadow-md p-6 text-white">
                 <h3 className="text-base font-bold flex items-center gap-2 mb-2">
                   <Download className="w-5 h-5" />
-                  Xuất File CAD (.DXF) Cho Formex
+                  Xuất File CAD (.DXF) Bo R{tabFillet}
                 </h3>
                 <p className="text-xs text-teal-100 mb-4 leading-relaxed">
-                  Biên dạng ngàm đã triệt tiêu hoàn toàn cổ thắt hẹp, giúp cắt trên <strong>Formex 5mm - 10mm</strong> tháo lắp liên tục không bị gập hay rách mộng.
+                  File xuất ra đã bo cung <strong>R{tabFillet}mm</strong> ở tất cả chân/đỉnh ngàm và <strong>R{cornerRadius}mm</strong> ở 4 góc tấm, sẵn sàng chạy CNC/Laser trên Formex.
                 </p>
 
                 <button
@@ -620,7 +614,7 @@ export default function App() {
                   onClick={() => setActiveTab('cnc')}
                   className="w-full py-2.5 px-4 bg-teal-900/40 hover:bg-teal-900/60 text-white font-medium text-xs rounded-xl transition flex items-center justify-center gap-1"
                 >
-                  Tinh chỉnh độ sâu & độ loe ngàm theo ý muốn →
+                  Kiểm tra thông số bo R5 & tải lẻ từng mẫu →
                 </button>
               </div>
             </div>
@@ -639,10 +633,10 @@ export default function App() {
                 <div>
                   <h2 className="text-lg font-bold text-slate-900 flex items-center gap-2">
                     <Sliders className="w-5 h-5 text-teal-600" />
-                    Bảng Tinh Chỉnh Cơ Khí Chuyên Dụng Cho Tấm Formex
+                    Thông Số Cơ Khí Chuyên Dụng Formex (Bo Góc R{tabFillet}mm)
                   </h2>
                   <p className="text-sm text-slate-500 mt-0.5">
-                    Điều chỉnh trực tiếp <strong>Độ loe khóa (Undercut)</strong> và <strong>Độ sâu ngàm</strong> để phù hợp với độ mềm của Formex
+                    Toàn bộ góc ngàm và góc tấm mặc định bo tròn <strong>R5mm</strong> để tối ưu đường chạy dao CNC và chống gãy Formex
                   </p>
                 </div>
 
@@ -655,68 +649,97 @@ export default function App() {
                 </button>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4">
-                <div className="bg-teal-50/70 p-3.5 rounded-xl border border-teal-200 lg:col-span-2">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-3.5">
+                <div className="bg-teal-50/70 p-3 rounded-xl border border-teal-200 lg:col-span-2">
                   <label className="block text-xs font-bold text-teal-900 mb-1">
-                    1. Chế độ Ngàm Formex (3 Preset chuẩn)
+                    1. Chế độ Ngàm Formex
                   </label>
                   <select
                     value={jointMode}
                     onChange={(e) => handleSelectJointPreset(e.target.value)}
                     className="w-full px-2.5 py-1.5 bg-white border border-teal-300 rounded-lg text-sm font-semibold text-teal-800"
                   >
-                    <option value="formex_trapezoid">Mộng Thang Chân Rộng (Có khung nhôm 2060)</option>
+                    <option value="formex_trapezoid">Mộng Thang Chân Rộng (Khung 2060)</option>
                     <option value="formex_wave">Ngàm Sóng Đàn Hồi Nhẹ (Loe 1.2mm)</option>
-                    <option value="single_heavy">Ngàm Đơn Bản Đại 90mm (1 Mộng Giữa)</option>
+                    <option value="single_heavy">Ngàm Đơn Bản Đại 90mm</option>
                   </select>
                 </div>
 
-                <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    2. Độ sâu ngàm (mm)
-                  </label>
-                  <input
-                    type="number"
-                    step="1"
-                    min="6"
-                    max="18"
-                    value={customDepth}
-                    onChange={(e) => setCustomDepth(Number(e.target.value) || 10)}
-                    className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-indigo-700"
-                  />
-                  <span className="text-[11px] text-slate-400">Khuyên dùng: 8 - 10mm</span>
-                </div>
-
-                <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    3. Độ loe khóa (mm)
+                    2. Bo góc ngàm R
                   </label>
                   <input
                     type="number"
                     step="0.5"
-                    min="-5"
-                    max="4"
-                    value={customUndercut}
-                    onChange={(e) => setCustomUndercut(Number(e.target.value))}
-                    className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-indigo-700"
+                    min="1"
+                    max="8"
+                    value={tabFillet}
+                    onChange={(e) => setTabFillet(Number(e.target.value) || 0)}
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-indigo-700"
                   />
-                  <span className="text-[11px] text-slate-400">Âm (-): Mộng thang | Dương (+): Khóa</span>
+                  <span className="text-[11px] text-slate-400">Chuẩn: 5.0 mm</span>
                 </div>
 
-                <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
+                <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
                   <label className="block text-xs font-bold text-slate-700 mb-1">
-                    4. Bù dao/tia cắt Kerf (mm)
+                    3. Bo 4 góc tấm R
                   </label>
                   <input
                     type="number"
-                    step="0.05"
+                    step="0.5"
                     min="0"
-                    max="1"
-                    value={kerf}
-                    onChange={(e) => setKerf(Number(e.target.value) || 0)}
-                    className="w-full px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-indigo-700"
+                    max="15"
+                    value={cornerRadius}
+                    onChange={(e) => setCornerRadius(Number(e.target.value) || 0)}
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-indigo-700"
                   />
-                  <span className="text-[11px] text-slate-400">Formex nên để 0.05 - 0.1mm</span>
+                  <span className="text-[11px] text-slate-400">Chuẩn: 5.0 mm</span>
+                </div>
+
+                <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    4. Độ sâu ngàm
+                  </label>
+                  <input
+                    type="number"
+                    step="1"
+                    min="8"
+                    max="18"
+                    value={customDepth}
+                    onChange={(e) => setCustomDepth(Number(e.target.value) || 11)}
+                    className="w-full px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-indigo-700"
+                  />
+                  <span className="text-[11px] text-slate-400">Tối ưu R5: 11 mm</span>
+                </div>
+
+                <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  <label className="block text-xs font-bold text-slate-700 mb-1">
+                    5. Độ loe / Kerf
+                  </label>
+                  <div className="flex gap-1.5">
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="-5"
+                      max="4"
+                      title="Độ loe khóa (mm)"
+                      value={customUndercut}
+                      onChange={(e) => setCustomUndercut(Number(e.target.value))}
+                      className="w-1/2 px-2 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-indigo-700"
+                    />
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0"
+                      max="1"
+                      title="Bù tia cắt Kerf (mm)"
+                      value={kerf}
+                      onChange={(e) => setKerf(Number(e.target.value) || 0)}
+                      className="w-1/2 px-2 py-1.5 bg-white border border-slate-300 rounded-lg text-sm font-bold text-emerald-700"
+                    />
+                  </div>
+                  <span className="text-[11px] text-slate-400">Loe: {customUndercut} | Kerf: {kerf}</span>
                 </div>
               </div>
             </div>
@@ -726,7 +749,7 @@ export default function App() {
               {[
                 {
                   title: '1. Mẫu Tấm Trung Tâm',
-                  desc: `Số lượng: ${stats.centers} tấm (4 cạnh mộng Formex)`,
+                  desc: `Số lượng: ${stats.centers} tấm (4 cạnh ngàm bo R${tabFillet}mm)`,
                   filename: 'Tam_Trung_Tam_Formex',
                   edges: [-1, 1, 1, -1],
                   badgeColor: 'bg-emerald-100 text-emerald-800',
@@ -734,7 +757,7 @@ export default function App() {
                 },
                 {
                   title: '2. Mẫu Tấm Viền (Sát khung 2060)',
-                  desc: `Số lượng: ${stats.edges} tấm (1 cạnh phẳng tựa khung nhôm)`,
+                  desc: `Số lượng: ${stats.edges} tấm (Góc ngoài bo R${cornerRadius}mm)`,
                   filename: 'Tam_Vien_Formex',
                   edges: [0, 1, 1, -1],
                   badgeColor: 'bg-blue-100 text-blue-800',
@@ -742,7 +765,7 @@ export default function App() {
                 },
                 {
                   title: '3. Mẫu Tấm Góc (Góc khung 2060)',
-                  desc: `Số lượng: ${stats.corners} tấm (2 cạnh phẳng góc khung nhôm)`,
+                  desc: `Số lượng: ${stats.corners} tấm (Góc vuông ngoài bo R${cornerRadius}mm)`,
                   filename: 'Tam_Goc_Formex',
                   edges: [0, 1, 1, 0],
                   badgeColor: 'bg-orange-100 text-orange-800',
@@ -756,7 +779,7 @@ export default function App() {
                   <div key={idx} className="bg-white rounded-2xl shadow-sm border border-slate-200 p-5 flex flex-col justify-between">
                     <div>
                       <span className={`inline-block px-3 py-1 rounded-full text-xs font-bold mb-2 ${item.badgeColor}`}>
-                        Sâu {customDepth}mm • Độ loe {customUndercut}mm
+                        Bo ngàm R{tabFillet}mm • Bo góc tấm R{cornerRadius}mm
                       </span>
                       <h3 className="text-base font-bold text-slate-900">{item.title}</h3>
                       <p className="text-xs text-slate-500 mt-1 mb-4">{item.desc}</p>
@@ -789,20 +812,20 @@ export default function App() {
                       className="w-full py-2.5 px-4 bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold rounded-xl transition flex items-center justify-center gap-2"
                     >
                       <Download className="w-4 h-4" />
-                      Tải {item.filename}.dxf
+                      Tải {item.filename}_R{tabFillet}.dxf
                     </button>
                   </div>
                 );
               })}
             </div>
 
-            {/* Giải thích kỹ thuật cho Formex */}
+            {/* Giải thích kỹ thuật */}
             <div className="bg-teal-50 border border-teal-200 rounded-2xl p-4 text-xs text-teal-950 flex items-start gap-3">
               <CheckCircle2 className="w-5 h-5 text-teal-600 shrink-0 mt-0.5" />
               <div className="space-y-1">
-                <p className="font-bold">Vì sao thiết kế này giải quyết triệt để lỗi gãy góc trên Formex?</p>
-                <p>• <strong>Khi để Độ loe âm (-2.5mm - Mộng Thang Chân Rộng):</strong> Phần gốc nối với thân tấm rộng tới 60mm và thuôn nhẹ về phía đỉnh. Khi đặt nằm trong <strong>khung nhôm 2060</strong>, 4 thanh nhôm viền đã khóa chặt toàn bộ sàn không cho chạy ngang, còn các mộng thang giữ cho mặt sàn phẳng tuyệt đối và tháo lắp nhẹ nhàng mà <strong>không bao giờ bị đứt cổ mộng</strong>.</p>
-                <p>• <strong>Khi để Độ loe dương nhỏ (+1.2mm - Ngàm Sóng Đàn Hồi):</strong> Chỉ tạo độ gài 1.2mm vừa đúng giới hạn đàn hồi của nhựa bọt Formex, giúp ấn sập xuống nhẹ nhàng mà không làm gập trắng hay rách tai ngàm.</p>
+                <p className="font-bold">Ưu điểm của thông số Bo Góc R{tabFillet}mm trên Formex:</p>
+                <p>• <strong>Chống tập trung ứng suất & xé rách Formex:</strong> Bán kính bo R5mm giúp phân tán đều lực uốn khi tháo lắp, không tạo góc gấp sắc làm gãy trắng bề mặt tấm Formex.</p>
+                <p>• <strong>Tương thích mũi phay CNC 3mm - 6mm:</strong> Với các góc lõm được bo R5mm, mũi phay CNC đường kính 3.175mm, 4mm hoặc 6mm có thể chạy lướt liên tục mà không bị khựng góc hay để lại góc nhọn thừa.</p>
               </div>
             </div>
           </div>
@@ -827,7 +850,7 @@ export default function App() {
                 onClick={() =>
                   runAIAssistant(
                     'floor',
-                    `Tôi cần cắt sàn sa bàn kích thước ${actualWidth}x${actualLength}mm bằng tấm Formex ghép từ ${stats.total} tấm vuông ${tileSize}x${tileSize}mm (${stats.centers} tấm trung tâm, ${stats.edges} tấm viền, ${stats.corners} tấm góc) có mộng nhô ra ${customDepth}mm. Hãy tính số lượng tấm Formex chuẩn khổ 1220x2440mm cần mua và cách xếp phôi tối ưu.`
+                    `Tôi cần cắt sàn sa bàn kích thước ${actualWidth}x${actualLength}mm bằng tấm Formex ghép từ ${stats.total} tấm vuông ${tileSize}x${tileSize}mm (${stats.centers} tấm trung tâm, ${stats.edges} tấm viền, ${stats.corners} tấm góc) có mộng bo R${tabFillet}mm nhô ra ${customDepth}mm. Hãy tính số lượng tấm Formex chuẩn khổ 1220x2440mm cần mua và cách xếp phôi tối ưu.`
                   )
                 }
                 className="w-full py-3 bg-teal-600 hover:bg-teal-700 text-white font-semibold rounded-xl text-sm flex items-center justify-center gap-2 transition"
@@ -876,7 +899,7 @@ export default function App() {
                 Chuyên gia Gia công Formex
               </div>
               <p className="text-sm text-slate-600">
-                Phân tích kỹ thuật cắt CNC (dao phay) hoặc Laser trên vật liệu bạn chọn để mép mộng không bị cháy hoặc xơ bavia.
+                Phân tích kỹ thuật cắt CNC (dao phay) hoặc Laser trên vật liệu bạn chọn để mép mộng bo R{tabFillet}mm mịn đẹp.
               </p>
               <select
                 value={material}
@@ -893,7 +916,7 @@ export default function App() {
                 onClick={() =>
                   runAIAssistant(
                     'mat',
-                    `Tôi gia công các tấm ghép sàn sa bàn ${tileSize}x${tileSize}mm bằng vật liệu "${material}" với mộng sâu ${customDepth}mm, độ loe ${customUndercut}mm. Hãy tư vấn nên cắt bằng máy CNC (dao xoắn 1 me) hay máy Laser, cách chọn thông số cắt và dung sai để lắp ghép khít, bền đẹp nhất.`
+                    `Tôi gia công các tấm ghép sàn sa bàn ${tileSize}x${tileSize}mm bằng vật liệu "${material}" với mộng bo tròn R${tabFillet}mm, sâu ${customDepth}mm, độ loe ${customUndercut}mm. Hãy tư vấn nên cắt bằng máy CNC (dao xoắn 1 me) hay máy Laser, cách chọn thông số cắt và dung sai để lắp ghép khít, bền đẹp nhất.`
                   )
                 }
                 className="w-full py-3 bg-indigo-600 hover:bg-indigo-700 text-white font-semibold rounded-xl text-sm flex items-center justify-center gap-2 transition"
